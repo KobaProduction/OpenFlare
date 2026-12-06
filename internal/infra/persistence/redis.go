@@ -20,6 +20,11 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
+const (
+	redisStartupTimeout    = 90 * time.Second
+	redisStartupRetryDelay = 5 * time.Second
+)
+
 var (
 	// Redis 全局 Redis 客户端实例
 	Redis redis.UniversalClient
@@ -48,6 +53,7 @@ func init() {
 			PoolTimeout:              time.Duration(cfg.PoolTimeout) * time.Second,
 			ConnMaxIdleTime:          time.Duration(cfg.ConnMaxIdleTime) * time.Second,
 			MaintNotificationsConfig: redisMaintNotificationsConfig(cfg.MaintNotifications),
+			ContextTimeoutEnabled:    true,
 		})
 		log.Println("[Redis] initialized in Cluster mode")
 	} else {
@@ -67,6 +73,7 @@ func init() {
 			PoolTimeout:              time.Duration(cfg.PoolTimeout) * time.Second,
 			ConnMaxIdleTime:          time.Duration(cfg.ConnMaxIdleTime) * time.Second,
 			MaintNotificationsConfig: redisMaintNotificationsConfig(cfg.MaintNotifications),
+			ContextTimeoutEnabled:    true,
 		}
 		if cfg.MasterName != "" {
 			client := redis.NewFailoverClient(options.Failover())
@@ -92,10 +99,37 @@ func init() {
 		log.Fatalf("[Redis] failed to init trace: %v\n", err)
 	}
 
-	// 测试连接
-	_, err := Redis.Ping(context.Background()).Result()
+	// A dependency may be starting or recovering independently of the app.
+	ctx, cancel := context.WithTimeout(context.Background(), redisStartupTimeout)
+	err := waitForRedis(ctx, func(ctx context.Context) error {
+		return Redis.Ping(ctx).Err()
+	}, redisStartupRetryDelay)
+	cancel()
 	if err != nil {
-		log.Fatalf("[Redis] failed to connect to redis: %v\n", err)
+		log.Fatalf("[Redis] dependency not ready within startup budget: %v", err)
+	}
+}
+
+func waitForRedis(ctx context.Context, ping func(context.Context) error, delay time.Duration) error {
+	var lastErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("redis startup wait ended: %w (last probe: %v)", err, lastErr)
+		}
+		err := ping(ctx)
+		if err == nil {
+			return nil
+		}
+		if lastErr == nil {
+			log.Printf("[Redis] waiting for dependency: %v", err)
+		}
+		lastErr = err
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 }
 

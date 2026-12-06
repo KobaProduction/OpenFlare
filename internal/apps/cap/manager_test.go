@@ -11,6 +11,8 @@ import (
 	"time"
 
 	pkgcap "github.com/Rain-kl/Wavelet/pkg/cap"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 )
 
 func installTestManagerSettings(t *testing.T) func() {
@@ -158,5 +160,57 @@ func TestVerifyTokenConcurrentRace(t *testing.T) {
 
 	if got := success.Load(); got != 1 {
 		t.Fatalf("successful VerifyToken count = %d, want %d", got, 1)
+	}
+}
+
+func TestCapRejectsPreResetChallengesAndTokens(t *testing.T) {
+	t.Cleanup(installTestManagerSettings(t))
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	manager := NewManager([]byte("reset-regression-test-secret"), pkgcap.NewRedisStore(client))
+	ctx := context.Background()
+	scope := "login"
+	used, err := manager.Generate(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unused, err := manager.Generate(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usedSolutions := pkgcap.Solve(used.Token, used.Challenge.C, used.Challenge.S, used.Challenge.D)
+	unusedSolutions := pkgcap.Solve(unused.Token, unused.Challenge.C, unused.Challenge.S, unused.Challenge.D)
+	redeemed, err := manager.Redeem(ctx, used.Token, usedSolutions, scope)
+	if err != nil || !redeemed.Success {
+		t.Fatalf("Redeem before reset = %+v, %v; want success", redeemed, err)
+	}
+
+	server.FlushAll()
+
+	replay, err := manager.Redeem(ctx, used.Token, usedSolutions, scope)
+	if err != nil || replay.Success {
+		t.Errorf("Redeem consumed challenge after reset = %+v, %v; want rejection", replay, err)
+	}
+	stale, err := manager.Redeem(ctx, unused.Token, unusedSolutions, scope)
+	if err != nil || stale.Success {
+		t.Errorf("Redeem unused pre-reset challenge = %+v, %v; want rejection", stale, err)
+	}
+	valid, err := manager.VerifyToken(ctx, redeemed.Token, scope)
+	if err != nil || valid {
+		t.Errorf("VerifyToken pre-reset token = %v, %v; want rejection", valid, err)
+	}
+	fresh, err := manager.Generate(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	solutions := pkgcap.Solve(fresh.Token, fresh.Challenge.C, fresh.Challenge.S, fresh.Challenge.D)
+	result, err := manager.Redeem(ctx, fresh.Token, solutions, scope)
+	if err != nil || !result.Success {
+		t.Fatalf("Redeem post-reset challenge = %+v, %v; want success", result, err)
+	}
+	valid, err = manager.VerifyToken(ctx, result.Token, scope)
+	if err != nil || !valid {
+		t.Errorf("VerifyToken post-reset token = %v, %v; want success", valid, err)
 	}
 }

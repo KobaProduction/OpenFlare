@@ -27,7 +27,7 @@ OpenFlare 的登录端点 `/api/v1/user/login` 缺少用户维度的防护机制
 2. **Server (控制面后端)**：
    * 暴露 `POST /api/cap/challenge` 接口，为客户端分发 PoW 难题和签名的 JWT Token。
    * 暴露 `POST /api/cap/redeem` 接口，校验客户端提交的 PoW 解答并核发带有失效时间的登录凭证（Redeem Token）。
-   * 将 Redeem Token 与对应过期时间保存在内存缓存/Redis 缓存中。
+   * 将已签发难题和 Redeem Token 分别以 TTL 保存在内存/Redis 缓存中；每个难题和凭证只能被原子消耗一次。
    * 在 `POST /api/v1/user/login` 接口中，若启用了验证码保护，先校验并消耗（单次失效）对应的 `cap-token`。
 
 ### 2.2 验证流时序图
@@ -41,11 +41,12 @@ sequenceDiagram
 
     User->>Browser: 打开登录页面
     Browser->>Server: POST /api/cap/challenge (获取难题)
+    Server->>Cache: 保存已签发难题 (TTL)
     Server->>Browser: 返回 {challenge, token, expires} (JWT 格式)
     Note over Browser: Widget 在后台(WASM/Worker)执行 PoW 难题计算
     Browser->>Server: POST /api/cap/redeem (提交 solutions + token)
     alt 校验 PoW 解答通过
-        Server->>Cache: 存储 Redeem Token (tokenKey:expires)
+        Server->>Cache: 原子消耗已签发难题，再存储 Redeem Token (tokenKey:expires)
         Server->>Browser: 返回 {success: true, token} (即 cap-token)
     else 校验失败
         Server->>Browser: 返回 {success: false, reason}
@@ -122,6 +123,6 @@ sequenceDiagram
 
 ## 4. 重放攻击防护与安全性权衡
 1. **JWT 临时状态绑定**：难题在生成时就被签入 JWT payload，包含过期时间限制（10 分钟）。
-2. **Replay 拦截（Nonce 消耗）**：当客户端调用 `/redeem` 提交解答时，后端在缓存中标记该 JWT Signature 已使用。重复提交相同的解密包将返回 `already_redeemed`。
+2. **Replay 拦截（Nonce 消耗）**：服务端签发难题时保存带 TTL 的签发记录；只有解答、作用域、有效期通过校验且能原子消耗该记录时才允许兑换。重复提交、升级前未完成的难题、清空缓存前的难题均返回 `already_redeemed`；缓存不可用时拒绝签发和兑换。此机制不保证回滚到旧缓存快照时的一次性语义，因此不得以旧快照作为自动清空恢复的替代方案。
 3. **Redeem 一次性核销（单次失效）**：当客户端登录并提交 `cap-token` 时，后端在检验到合法性后立即从缓存中删除该 Key，防止黑客提取历史正确的 `cap-token` 进行重放登录。
 4. **验证机制无感化**：通过调整 `c (难题数)`、`d (难度)` 等参数平衡求解耗时与反爬强度，用户在后台静默解出，不打断登录流程。

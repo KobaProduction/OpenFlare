@@ -8,6 +8,7 @@ import (
 
 	"github.com/Rain-kl/Wavelet/internal/shared/response"
 	pkgcap "github.com/Rain-kl/Wavelet/pkg/cap"
+	"github.com/Rain-kl/Wavelet/pkg/logger"
 	"github.com/gin-gonic/gin"
 )
 
@@ -49,7 +50,8 @@ func Challenge(c *gin.Context) {
 	}
 	resp, err := mgr.Generate(c.Request.Context(), req.Scope)
 	if err != nil {
-		response.AbortInternal(c, err.Error())
+		logger.ErrorF(c.Request.Context(), "CAPTCHA operation failed: %v", err)
+		response.AbortInternal(c, "captcha temporarily unavailable")
 		return
 	}
 
@@ -85,7 +87,8 @@ func Redeem(c *gin.Context) {
 	}
 	resp, err := mgr.Redeem(c.Request.Context(), req.Token, req.Solutions, req.Scope)
 	if err != nil {
-		response.AbortInternal(c, err.Error())
+		logger.ErrorF(c.Request.Context(), "CAPTCHA operation failed: %v", err)
+		response.AbortInternal(c, "captcha temporarily unavailable")
 		return
 	}
 

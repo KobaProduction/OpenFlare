@@ -204,6 +204,29 @@ func MarkFailedTaskExecutionsSucceededTx(
 		}).Error
 }
 
+// ListUnfinishedTaskExecutionsAfter returns a bounded page for offline broker recovery.
+func ListUnfinishedTaskExecutionsAfter(ctx context.Context, after uint64, limit int) ([]model.TaskExecution, error) {
+	var executions []model.TaskExecution
+	err := db.DB(ctx).Select("id", "task_id", "status").
+		Where("id > ? AND status IN ?", after, []model.TaskExecutionStatus{
+			model.TaskExecutionStatusPending, model.TaskExecutionStatusRunning,
+		}).Order("id ASC").Limit(limit).Find(&executions).Error
+	return executions, err
+}
+
+// MarkLostTaskExecution records an unknown outcome without replaying external effects.
+func MarkLostTaskExecution(ctx context.Context, execution model.TaskExecution, event string, now time.Time) (bool, error) {
+	result := db.DB(ctx).Model(&model.TaskExecution{}).
+		Where("id = ? AND status = ?", execution.ID, execution.Status).
+		Updates(map[string]any{
+			"status":        model.TaskExecutionStatusFailed,
+			"retryable":     false,
+			"finished_at":   now,
+			"error_message": "Task missing after Valkey recovery (" + event + "); outcome unknown, verify external effects before resubmitting",
+		})
+	return result.RowsAffected == 1, result.Error
+}
+
 // CleanupTaskExecutionLogs removes finished task execution logs according to frequency-based retention.
 func CleanupTaskExecutionLogs(ctx context.Context, now time.Time) (model.TaskExecutionCleanupStats, error) {
 	const (

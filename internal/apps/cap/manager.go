@@ -52,7 +52,18 @@ func (m *Manager) Generate(ctx context.Context, scope string) (*pkgcap.Challenge
 		Difficulty: settings.ChallengeDifficulty,
 		Expires:    settings.ChallengeTTL,
 	}
-	return pkgcap.GenerateChallenge(m.secret, challengeConfig, scope)
+	challenge, err := pkgcap.GenerateChallenge(m.secret, challengeConfig, scope)
+	if err != nil {
+		return nil, err
+	}
+	// A signed challenge alone is not sufficient after loss of the nonce store.
+	// Keep an expiring issuance record and consume it atomically at redemption.
+	key := "cap:challenge:" + pkgcap.JwtSigHex(challenge.Token)
+	ttl := max(time.Until(time.UnixMilli(challenge.Expires)), time.Millisecond)
+	if err := m.store.Set(ctx, key, "1", ttl); err != nil {
+		return nil, err
+	}
+	return challenge, nil
 }
 
 // RedeemResponse is returned to the client on redeem.
@@ -70,21 +81,18 @@ func (m *Manager) Redeem(ctx context.Context, token string, solutions []int, sco
 		return &RedeemResponse{Success: false, Error: "invalid_token"}, nil
 	}
 
-	nonceKey := "cap:nonce:" + sigHex
+	challengeKey := "cap:challenge:" + sigHex
 
-	payload, err := pkgcap.VerifyChallengeSolutions(token, solutions, m.secret, scope)
+	_, err := pkgcap.VerifyChallengeSolutions(token, solutions, m.secret, scope)
 	if err != nil {
 		return &RedeemResponse{Success: false, Error: err.Error()}, nil //nolint:nilerr // validation errors are returned as response, not system errors
 	}
 
-	now := time.Now().UnixNano() / int64(time.Millisecond)
-	nonceTTL := max(time.Duration(payload.Expires-now)*time.Millisecond, time.Second)
-
-	set, err := m.store.SetNX(ctx, nonceKey, "1", nonceTTL)
+	_, issued, err := m.store.GetAndDelete(ctx, challengeKey)
 	if err != nil {
 		return &RedeemResponse{Success: false, Error: "nonce_store_error"}, err
 	}
-	if !set {
+	if !issued {
 		return &RedeemResponse{Success: false, Error: "already_redeemed"}, nil
 	}
 
