@@ -5,12 +5,15 @@ package cap
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	pkgcap "github.com/Rain-kl/OpenFlare/pkg/cap"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 )
 
 func installTestManagerSettings(t *testing.T) func() {
@@ -158,5 +161,57 @@ func TestVerifyTokenConcurrentRace(t *testing.T) {
 
 	if got := success.Load(); got != 1 {
 		t.Fatalf("successful VerifyToken count = %d, want %d", got, 1)
+	}
+}
+
+func TestChallengeCannotBeRedeemedAfterStoreReset(t *testing.T) {
+	defer installTestManagerSettings(t)()
+	ctx := context.Background()
+	broker := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: broker.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	manager := NewManager([]byte("fixture-secret-at-least-sixteen-bytes"), pkgcap.NewRedisStore(client))
+
+	challenge, err := manager.Generate(ctx, "login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	solutions := pkgcap.Solve(challenge.Token, challenge.Challenge.C, challenge.Challenge.S, challenge.Challenge.D)
+	first, err := manager.Redeem(ctx, challenge.Token, solutions, "login")
+	if err != nil || !first.Success {
+		t.Fatalf("initial redemption = %+v, %v", first, err)
+	}
+	broker.FlushAll()
+	replay, err := manager.Redeem(ctx, challenge.Token, solutions, "login")
+	if err != nil || replay.Success {
+		t.Fatalf("redemption after broker reset = %+v, %v; want rejected proof", replay, err)
+	}
+	fresh, err := manager.Generate(ctx, "login")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshSolutions := pkgcap.Solve(fresh.Token, fresh.Challenge.C, fresh.Challenge.S, fresh.Challenge.D)
+	redeemed, err := manager.Redeem(ctx, fresh.Token, freshSolutions, "login")
+	if err != nil || !redeemed.Success {
+		t.Fatalf("new challenge after reset = %+v, %v; want success", redeemed, err)
+	}
+}
+
+type failingIssuanceStore struct {
+	pkgcap.Store
+}
+
+func (failingIssuanceStore) Set(context.Context, string, string, time.Duration) error {
+	return errors.New("fixture issuance store unavailable")
+}
+
+func TestGenerateFailsWhenIssuanceCannotBeStored(t *testing.T) {
+	defer installTestManagerSettings(t)()
+	store := pkgcap.NewMemoryStore(0)
+	defer store.Close()
+	manager := NewManager([]byte("fixture-secret-at-least-sixteen-bytes"), failingIssuanceStore{Store: store})
+	challenge, err := manager.Generate(context.Background(), "login")
+	if err == nil || challenge != nil {
+		t.Fatalf("Generate = %+v, %v; want failure without challenge", challenge, err)
 	}
 }

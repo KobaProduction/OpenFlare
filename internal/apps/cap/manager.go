@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ const (
 	redeemVerTokenLength = 15 // 兑换验证 Token 字节长度
 	tokenPartsCount      = 2  // 兑换 Token 由两部分组成
 	valuePartsCount      = 2  // 存储值由 scope 和过期时间组成
+	challengeKeyPrefix   = "cap:challenge:"
 )
 
 // Manager orchestrates challenge generation and solution validation.
@@ -52,7 +54,21 @@ func (m *Manager) Generate(ctx context.Context, scope string) (*pkgcap.Challenge
 		Difficulty: settings.ChallengeDifficulty,
 		Expires:    settings.ChallengeTTL,
 	}
-	return pkgcap.GenerateChallenge(m.secret, challengeConfig, scope)
+	if m.store == nil {
+		return nil, errors.New("captcha store is unavailable")
+	}
+	challenge, err := pkgcap.GenerateChallenge(m.secret, challengeConfig, scope)
+	if err != nil {
+		return nil, err
+	}
+	// Require an expiring issuance record so losing the nonce store cannot
+	// make an old, correctly signed proof redeemable again.
+	key := challengeKeyPrefix + pkgcap.JwtSigHex(challenge.Token)
+	ttl := max(time.Until(time.UnixMilli(challenge.Expires)), time.Millisecond)
+	if err := m.store.Set(ctx, key, "1", ttl); err != nil {
+		return nil, err
+	}
+	return challenge, nil
 }
 
 // RedeemResponse is returned to the client on redeem.
@@ -70,21 +86,16 @@ func (m *Manager) Redeem(ctx context.Context, token string, solutions []int, sco
 		return &RedeemResponse{Success: false, Error: "invalid_token"}, nil
 	}
 
-	nonceKey := "cap:nonce:" + sigHex
-
-	payload, err := pkgcap.VerifyChallengeSolutions(token, solutions, m.secret, scope)
+	_, err := pkgcap.VerifyChallengeSolutions(token, solutions, m.secret, scope)
 	if err != nil {
 		return &RedeemResponse{Success: false, Error: err.Error()}, nil //nolint:nilerr // validation errors are returned as response, not system errors
 	}
 
-	now := time.Now().UnixNano() / int64(time.Millisecond)
-	nonceTTL := max(time.Duration(payload.Expires-now)*time.Millisecond, time.Second)
-
-	set, err := m.store.SetNX(ctx, nonceKey, "1", nonceTTL)
+	_, issued, err := sGetAndDelete(ctx, m.store, challengeKeyPrefix+sigHex)
 	if err != nil {
 		return &RedeemResponse{Success: false, Error: "nonce_store_error"}, err
 	}
-	if !set {
+	if !issued {
 		return &RedeemResponse{Success: false, Error: "already_redeemed"}, nil
 	}
 
