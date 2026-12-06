@@ -1,0 +1,64 @@
+name: Build pinned recovery runtime images
+
+on:
+  push:
+    branches: [build/runtime-recovery-v4]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: openflare
+            dockerfile: docker/Dockerfile
+            version: v4.3.3-intens.9b5e994e
+          - component: openflare-edge
+            dockerfile: docker/Dockerfile.edge
+            version: edge-v1.2.3-intens.9b5e994e
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 9b5e994ec00d9e888dabd0f0e92361c5442dd850
+          persist-credentials: false
+      - name: Build and verify pinned runtime
+        env:
+          COMPONENT: ${{ matrix.component }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          revision="$(git rev-parse HEAD)"
+          test "$revision" = 9b5e994ec00d9e888dabd0f0e92361c5442dd850
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$COMPONENT:runtime-recovery-${revision:0:8}"
+          docker buildx create --use --driver docker-container
+          docker buildx build --load --platform linux/amd64 \
+            --file "$DOCKERFILE" --tag "$image" \
+            --build-arg "VERSION=$VERSION" \
+            --label "org.opencontainers.image.revision=$revision" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          if [ "$COMPONENT" = openflare ]; then
+            docker run --rm --network none -e APP_ENV=development \
+              -e DB_ENABLED=false -e REDIS_ENABLED=false -e CLICKHOUSE_ENABLED=false \
+              "$image" --version | grep -F "$VERSION"
+          else
+            docker run --rm --network none "$image" --version | grep -F "${VERSION#edge-v}"
+          fi
+      - name: Publish only commit-specific image
+        env:
+          COMPONENT: ${{ matrix.component }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          revision="$(git rev-parse HEAD)"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$COMPONENT:runtime-recovery-${revision:0:8}"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || :' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          docker buildx imagetools inspect "$image"
