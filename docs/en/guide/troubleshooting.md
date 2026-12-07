@@ -52,3 +52,13 @@ docker compose exec openflare openflare-server reset-passwd
 
 - **Auth / Captcha failures**: Verify Captcha keys and domain allowlists under **System settings** > **Security**, and confirm identical `session_secret` values across all Server replicas.
 - **Upload failures**: Check storage directory permissions, disk space, and reverse-proxy `client_max_body_size` limits.
+
+## Redis / Valkey recovery
+
+During startup, the Control Plane waits up to 90 seconds for PostgreSQL (including configured replicas), then up to 90 seconds for Redis when enabled. Each readiness probe is bounded. The API and task consumers start only after dependency readiness and the existing migration/bootstrap steps complete. If the startup deadline expires, the process exits with an error so the service manager can apply its restart policy. Check connectivity, configuration and available disk space if startup fails. An ordinary disconnect does not trigger task reconciliation. After Redis data loss, clients must obtain fresh Cap challenges.
+
+The optional `docker-compose.recovery.yaml` overlay is intended only for a dedicated, rebuildable Valkey DB 0 (the default private container network without a broker password) and a single fused `all` Control Plane. Do not use it with shared Redis, Cluster, Sentinel, or split API / Worker / Scheduler deployments. The overlay explicitly starts `all --recover-valkey`; ordinary server roles do not read or act on recovery markers. The default Compose configuration does not enable this overlay. Back up the data, verify disk headroom, and explicitly accept the possible loss of cache, session and queue data before opting in.
+
+Under disk pressure the wrapper waits for space to become available. It quarantines old files and creates an empty instance only after confirmed AOF corruption; unclassified failures do not authorize automatic removal. When a recovery marker is present, the Control Plane stops and reconciles unfinished database task records on its next startup. Missing tasks are marked failed and non-retryable, because their external effects may already have occurred. Review retained quarantine files and backups before manually cleaning them up.
+
+This is not a host-wide disk quota or an exactly-once execution guarantee.

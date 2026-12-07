@@ -555,6 +555,26 @@ impl SnapshotStore {
     }
 }
 
+/// Capacity failures may originate in file IO or in the JSON writer.
+pub(crate) fn is_disk_pressure(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+
+    error.chain().any(|cause| {
+        let kind = cause
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind)
+            .or_else(|| {
+                cause
+                    .downcast_ref::<serde_json::Error>()
+                    .and_then(serde_json::Error::io_error_kind)
+            });
+        matches!(
+            kind,
+            Some(ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
+        )
+    })
+}
+
 pub fn persist_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let parent = path
         .parent()

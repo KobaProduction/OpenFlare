@@ -23,6 +23,13 @@ sidebar: false
 >[4.3.2] 生产环境（`APP_ENV=production`）不再允许 `app.session_secret` / `APP_SESSION_SECRET` 使用空值或默认占位符（如 `change-me-to-a-random-string-in-production`、`changeme`、`secret` 等），否则服务将拒绝启动。若数据库内已存在使用旧密钥加密的凭证（TLS 私钥、DNS 凭证、ACME 密钥与 Cloudflare 令牌），直接更换新密钥会导致旧密文无法解密；需先通过 `rotate-credentials` 完成重加密再以新密钥和 `APP_ENV=production` 启动（若已先修改配置为新密钥，请按下方 `[v4.3.2]` 的迁移步骤临时传入旧密钥与 `APP_ENV=development` 执行迁移）。
 ## [Unreleased]
 
+### 🛠 修复
+
+- Redis 数据丢失后，拒绝使用已签发但失去签发记录的 Cap 挑战；兑换仍为一次性操作。
+- 本地对象存储先完整写入临时文件，校验长度后再替换目标，避免写入失败时破坏原有对象。
+- Edge 保存站点快照时遇到磁盘空间或配额不足，继续使用最后一份健康快照，并在空间恢复后自动重试同一修订；无效配置仍按原规则阻止重试。 普通启动时若就绪文件暂时无法写入，已恢复的代理继续服务并重试写入，不提前确认就绪或放宽试运行升级的确认条件。
+- 控制面启动时等待暂不可用的 PostgreSQL（含已配置副本）和 Redis；可选的专用 Valkey 恢复方案在确认 AOF 损坏后隔离旧数据，并在一体化服务重启时核对丢失的任务执行记录，不自动重放结果未知的任务。
+
 ### 💄 其他
 
 - 开源协议切换为 GNU Affero General Public License v3.0 only（`AGPL-3.0-only`），覆盖控制面、前端、边缘节点与共享组件，并同步更新源码 SPDX 许可头与说明文档。
